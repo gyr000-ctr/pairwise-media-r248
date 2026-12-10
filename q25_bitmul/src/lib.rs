@@ -233,8 +233,94 @@ pub fn baseline(data: &[u8], out: &mut [f64]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// 一个点积块的整数结果，以及是否含哨兵激活。
+///
+/// 32 对乘积都是小整数（|w|≤8、|a|≤127，单项 |w·a|≤1016），按 8 条独立累加链
+/// 相加后总和 ≤32512，远小于 2^53，故 `i64` 求和全程精确；转成 `f64` 也无舍入，
+/// 与逐元素整数累加的参照逐位相同。
+#[inline(always)]
+fn dot_block(w: &[u8; 16], a: &[i8; 32]) -> (i64, bool) {
+    let mut acc = [0i64; 8];
+    let mut bad = false;
+    // 先高半字节：权重 2i 在高四位、2i+1 在低四位。前 16 个权重压在前 8 字节，
+    // 后 16 个压在后 8 字节，因此一次循环处理 4 对乘积。
+    for k in 0..8 {
+        let b0 = w[k] as i32;
+        let b1 = w[k + 8] as i32;
+        let hi0 = ((b0 >> 4) ^ 0x8) - 0x8;
+        let lo0 = ((b0 & 0x0F) ^ 0x8) - 0x8;
+        let hi1 = ((b1 >> 4) ^ 0x8) - 0x8;
+        let lo1 = ((b1 & 0x0F) ^ 0x8) - 0x8;
+        let a0 = a[2 * k] as i32;
+        let a1 = a[2 * k + 1] as i32;
+        let a2 = a[2 * k + 16] as i32;
+        let a3 = a[2 * k + 17] as i32;
+        bad |= (a0 == SENTINEL as i32) | (a1 == SENTINEL as i32)
+            | (a2 == SENTINEL as i32) | (a3 == SENTINEL as i32);
+        acc[k] += (hi0 * a0) as i64;
+        acc[k] += (lo0 * a1) as i64;
+        acc[k] += (hi1 * a2) as i64;
+        acc[k] += (lo1 * a3) as i64;
+    }
+    let mut sum = 0i64;
+    for v in acc {
+        sum += v;
+    }
+    (sum, bad)
+}
+
 /// 返回整块汇总，并把每块点积写进 out（长度必须不小于块数；跳过块记 0）。
 /// 错误码见 Code；未知类型与含哨兵激活的块按跳过处理，编号只用于计数口径。
+///
+/// 单次调用不申请任何堆内存：全部状态都在栈上，`out` 由调用方提供。
 pub fn scan(data: &[u8], out: &mut [f64]) -> Result<Report, Code> {
-    todo!()
+    let (nblocks, nw) = header(data)?;
+    let n = nblocks as usize;
+    if out.len() < n {
+        return Err(Code::OutBufferTooSmall);
+    }
+    if data.len() != HEADER + n * BLOCK {
+        return Err(Code::LengthMismatch);
+    }
+
+    let mut blocks = 0u32;
+    let mut skipped = 0u32;
+    let mut total = 0.0f64;
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+
+    for (b, slot) in out.iter_mut().take(n).enumerate() {
+        let rec = &data[HEADER + b * BLOCK..HEADER + b * BLOCK + BLOCK];
+        let kind = rec[0];
+        if kind != 0 {
+            *slot = 0.0;
+            skipped += 1;
+            continue;
+        }
+        let mut w = [0u8; 16];
+        w.copy_from_slice(&rec[1..17]);
+        let mut a = [0i8; 32];
+        for (dst, src) in a.iter_mut().zip(&rec[17..49]) {
+            *dst = *src as i8;
+        }
+        let (dot, bad) = dot_block(&w, &a);
+        if bad {
+            *slot = 0.0;
+            skipped += 1;
+            continue;
+        }
+        let dot = dot as f64;
+        *slot = dot;
+        blocks += 1;
+        total += dot;
+        if dot < mn {
+            mn = dot;
+        }
+        if dot > mx {
+            mx = dot;
+        }
+    }
+
+    let weights = blocks as u64 * nw as u64;
+    Ok(Report { blocks, skipped, weights, total, min: mn, max: mx })
 }
